@@ -19,7 +19,7 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[2]
 MYPY_FILES = (
-    "app/contracts.py", "app/ssh_executor.py", "app/jobs.py",
+    "app/contracts.py", "app/ssh_executor.py", "app/jobs.py", "app/job_waiters.py",
     "app/history.py", "app/observability.py", "app/form_body.py", "app/runtime_files.py",
     "app/control.py", "app/control_cli.py", "app/request_trace.py", "ops/preview/preview.py",
     "app/file_audit.py", "app/file_helper.py", "app/file_transport.py",

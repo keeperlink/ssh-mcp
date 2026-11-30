@@ -28,6 +28,7 @@ from .file_audit import init_file_schema
 from .approval_status import approval_status_context, decode
 from .grant_unlocks import finish_once_root, root_access_context
 from .output_codec import OutputCorruption, encode as encode_output, decode as decode_output
+from .job_waiters import CompletionNotifier
 from .sqlite_support import _ClosingConnection, _prepare_path
 from .ssh_executor import ReadinessDenied, SSHDenied, SSHExecutor, SSHResult, OutputLimitExceeded
 
@@ -114,6 +115,8 @@ class JobStore:
         self.path = path
         self.retention_seconds = retention_seconds
         self.retention_months = retention_months
+        # Wakes wait_job callers after a committed terminal write.
+        self.notifier = CompletionNotifier()
         with self._connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
@@ -332,6 +335,8 @@ class JobStore:
             if denied:
                 _record_outcome(db, str(row["server"]), status, "none")
             db.execute("COMMIT")
+        if denied:
+            self.notifier.notify(job_id)
 
     def reject_unscheduled(self, job_id: str, message: str) -> None:
         """Finish an admitted pre-gate request if scheduling is refused."""
@@ -355,6 +360,7 @@ class JobStore:
                 raise RuntimeError("Pre-execution job state changed unexpectedly")
             _record_outcome(db, str(row["server"]), "failed", "none")
             db.execute("COMMIT")
+        self.notifier.notify(job_id)
 
     def begin(self, job_id: str) -> bool:
         with self._connect() as db:
@@ -450,6 +456,7 @@ class JobStore:
                             )
             db.execute("COMMIT")
         if server is not None:
+            self.notifier.notify(job_id)
             # Fixed, safe fields only. Never log SSH stderr, commands or actors.
             LOG.info("ssh_mcp_job_completed %s", json.dumps({
                 "server": server, "status": status, "failure_kind": failure_kind,
@@ -535,6 +542,7 @@ class JobStore:
                 (target_type, target_id, via, now, reason),
             )
         if queued_job_server is not None:
+            self.notifier.notify(target_id)
             # Match JobStore.finish's fixed-field completion event, emitted
             # only after the audit and terminal status have both committed.
             # Never log the actor, job ID, cancellation reason, or SQL error.
@@ -558,6 +566,25 @@ class JobStore:
                 "SELECT * FROM jobs WHERE actor=? AND id=?", (actor, job_id)
             ).fetchone()
         return self._summary(row) if row else None
+
+    def status_for(self, actor: str, history_id: str) -> str | None:
+        """Cheap indexed, actor-scoped status read for an active wait.
+
+        Uses the primary keys directly instead of the History view, whose
+        ``'file_' || id`` projection cannot use the file audit index.
+        """
+        with self._connect() as db:
+            if history_id.startswith("file_"):
+                row = db.execute(
+                    "SELECT status FROM file_operations WHERE id=? AND actor=?",
+                    (history_id[5:], actor),
+                ).fetchone()
+            else:
+                row = db.execute(
+                    "SELECT status FROM jobs WHERE id=? AND actor=?",
+                    (history_id, actor),
+                ).fetchone()
+        return str(row["status"]) if row is not None else None
 
     @staticmethod
     def _summary(row: sqlite3.Row) -> dict[str, Any]:

@@ -13,6 +13,7 @@ from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from . import config
+from .job_waiters import DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS
 
 CONTRACT_VERSION = "2.0"
 ArgItem = Annotated[str, Field(min_length=1, max_length=config.SSH_MAX_ARGUMENT_BYTES, strict=True)]
@@ -159,6 +160,12 @@ class CancelBatchRequest(StrictRequest):
 
 class GetJobRequest(StrictRequest):
     job_id: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+class WaitJobRequest(GetJobRequest):
+    """Bounded wait for a terminal state; never alters the job."""
+    wait_seconds: int = Field(default=DEFAULT_WAIT_SECONDS, ge=1, le=MAX_WAIT_SECONDS,
+                              strict=True)
 
 
 class GetJobOutputRequest(GetJobRequest):
@@ -484,15 +491,21 @@ class JobSummary(BaseModel):
 
 class FileHistoryOutcome(BaseModel):
     path: str
-    status: Literal["applied", "failed", "not_attempted"]
+    status: Literal["applied", "failed", "not_attempted", "applicable", "unchanged"]
     bytes: int
     error_code: str | None = None
 
 
 class TransferHistoryMetadata(BaseModel):
     """Only safe, fixed metadata in the read-only SSH audit history."""
-    direction: Literal["upload", "download"]
+    direction: Literal["upload", "download", "relay"]
     mode: Literal["create", "overwrite"] | None = None
+    source_server: str | None = None
+    dest_server: str | None = None
+    source_path: str | None = None
+    dest_path: str | None = None
+    source_privileged: bool | None = None
+    dest_privileged: bool | None = None
     size: int | None = None
     offset: int | None = None
     next_offset: int | None = None
@@ -520,6 +533,17 @@ class ExecuteCommandResponse(BaseModel):
 
 class GetJobResponse(BaseModel):
     job: JobDetail
+
+
+class WaitStatus(BaseModel):
+    completed: bool
+    waited_seconds: float
+    wait_seconds: int
+
+
+class WaitJobResponse(BaseModel):
+    job: JobDetail
+    wait: WaitStatus
 
 
 class OutputChunk(BaseModel):
@@ -720,6 +744,8 @@ CONTRACTS: tuple[ToolContract, ...] = (
     ToolContract("execute_command", "Request an audited, allowlisted command job.", ExecuteCommandRequest, ExecuteCommandResponse, False),
     ToolContract("get_job", "Read the state of one job.", GetJobRequest, GetJobResponse, True),
     ToolContract("get_job_output", "Read a bounded output chunk.", GetJobOutputRequest, GetJobOutputResponse, True),
+    ToolContract("wait_job", "Wait a bounded time for a terminal job state without altering the job.",
+                 WaitJobRequest, WaitJobResponse, True),
     ToolContract("list_jobs", "Search retained jobs with filters and cursor pagination.", ListJobsRequest, ListJobsResponse, True),
     ToolContract("get_job_stats", "Aggregate retained job outcomes and durations.", GetJobStatsRequest, GetJobStatsResponse, True),
     ToolContract("cancel_job", "Request cancellation of a running job.", CancelJobRequest, CancelJobResponse, False),
