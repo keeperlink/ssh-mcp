@@ -408,11 +408,44 @@ class JobHTTPTests(unittest.TestCase):
                             and row["started_at"] is None
                             for row in history["jobs"]))
 
+    def test_wait_job_returns_terminal_snapshot_and_validates_input(self):
+        tools = {item["name"]: item for item in self.rpc("tools/list", {})["tools"]}
+        self.assertTrue(tools["wait_job"]["annotations"]["readOnlyHint"])
+        self.assertIn("wait_job", tools["submit_job"]["description"])
+        self.assertNotIn("Poll get_job", tools["submit_job"]["description"])
+        submitted = self.tool("submit_job", {
+            "server": "demo-node-b", "argv": ["hostname"],
+            "reason": "synthetic wait acceptance",
+        })
+        job_id = json.loads(submitted["content"][0]["text"])["job"]["id"]
+        with sqlite3.connect(os.environ["SSH_JOBS_DB"]) as db:
+            before = db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+        waited = self.tool("wait_job", {"job_id": job_id, "wait_seconds": 10})
+        self.assertFalse(waited.get("isError"), waited)
+        data = json.loads(waited["content"][0]["text"])
+        self.assertEqual(data["job"]["status"], "succeeded")
+        self.assertTrue(data["wait"]["completed"])
+        self.assertEqual(data["wait"]["wait_seconds"], 10)
+        self.assertNotIn("actor", data["job"])
+        with sqlite3.connect(os.environ["SSH_JOBS_DB"]) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], before)
+        from app.contracts import ExecuteCommandRequest
+        from app.jobs import JobStore
+        foreign = JobStore(Path(os.environ["SSH_JOBS_DB"])).create(
+            "client:another-actor", ExecuteCommandRequest(
+                server="demo-node-b", argv=["id"], reason="foreign job"))
+        for arguments in ({"job_id": foreign},
+                          {"job_id": job_id, "wait_seconds": 0},
+                          {"job_id": job_id, "wait_seconds": 901},
+                          {"job_id": "unknown-job-id"}):
+            with self.subTest(arguments=arguments):
+                self.assertTrue(self.tool("wait_job", arguments).get("isError"))
+
     def test_mcp_job_registration_and_ownership(self):
         names = {item["name"] for item in self.rpc("tools/list", {})["tools"]}
         self.assertTrue({
             "submit_job", "get_job", "get_job_output", "list_jobs", "cancel_job",
-            "execute_command", "list_servers", "get_status", "get_job_stats",
+            "execute_command", "list_servers", "get_status", "get_job_stats", "wait_job",
         }.issubset(names))
         submitted = self.tool("submit_job", {
             "server": "demo-node-b", "argv": ["hostname", "-s"],

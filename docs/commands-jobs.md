@@ -46,8 +46,23 @@ whether the outcome is an ordinary command error or a transport issue.
 ## Async execution and durable results
 
 `submit_job` returns a durable ID without waiting for completion.
-`get_job` polls status and exit code; `get_job_output` pages through
-bounded stdout and stderr using returned cursors. `list_jobs` and
+`wait_job` waits up to `wait_seconds` (default 60, maximum 900) for the
+job to reach a terminal state and returns the same snapshot as `get_job`
+plus a `wait` object. It returns at once for a finished job, and
+`wait.completed=false` means the deadline passed while the job kept
+running. Call it again to keep waiting. Do not run remote `sleep` commands
+to poll. Waiting is read-only and in-process: it never cancels, retries or
+alters the job, uses no SSH connection or execution slot, and creates no
+job record. A committed terminal write wakes waiters immediately; a local
+recheck every 10 seconds is only a safety net. At most 256 waits run at
+once; beyond that `wait_job` fails and `get_job` still works.
+`wait_job` also covers file transfers (`file_` IDs). Use `get_batch` for
+command batches. The 900-second maximum matches the longest request the
+service already holds open (`execute_commands` and the default
+`SSH_MAX_TIMEOUT_SECONDS`); a client whose tool timeout is shorter should
+request a smaller `wait_seconds`.
+`get_job` reads current status and exit code immediately; `get_job_output`
+pages through bounded stdout and stderr using returned cursors. `list_jobs` and
 `get_job_stats` search retained jobs. `get_status` reports
 service/job health; `list_servers` returns an object keyed by aliases the OAuth operator
 is authorized to see.

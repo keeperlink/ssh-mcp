@@ -14,6 +14,7 @@ from pathlib import Path
 import secrets
 import time
 from dataclasses import asdict
+from typing import Any
 
 from mcp.server import Server
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -37,7 +38,7 @@ from .conversation_access import (
 from .config import MCP_ALLOWED_HOSTS, MCP_ALLOWED_ORIGINS, MCP_ISSUER, MCP_RESOURCE, MCP_SCOPES
 from .contracts import (
     CancelJobRequest, ExecuteCommandRequest, GetJobOutputRequest,
-    GetJobRequest, GetJobStatsRequest, ListJobsRequest, ListServersRequest,
+    GetJobRequest, GetJobStatsRequest, ListJobsRequest, ListServersRequest, WaitJobRequest,
     ReadFileRequest, WriteFileRequest, ApplyPatchRequest,
     UploadFileRequest, UploadFileContentRequest, DownloadFileRequest, TransferFileRequest,
     ExecuteCommandsRequest, GetBatchRequest, ListBatchesRequest, CancelBatchRequest,
@@ -45,6 +46,7 @@ from .contracts import (
 from .batch import BatchManager
 from .grant_unlocks import RootAccess, finish_once_root, root_access_context
 from .jobs import JobManager, JobStore
+from .job_waiters import WaiterCapacityError, wait_for_terminal
 from .file_transfer import BinaryTransferService
 from .host_relay import HostRelayService
 from .binary_probe import BinaryProbeError, BinaryProbeRequest, probe_exchange
@@ -153,10 +155,19 @@ JOB_TOOLS = [
         "For explicit bash -c/-lc scripts use strict_bash=true rather than "
         "writing set -euo pipefail. Optional privileged=true requires signed host "
         "privilege policy, passworded sudo, and operator approval when restricted. "
-        "Poll get_job/get_job_output for results.",
+        "Use wait_job to wait for completion, then get_job_output for output; "
+        "do not run remote sleep commands to poll.",
         ExecuteCommandRequest, read_only=False),
-    _job_tool("get_job", "Poll the status, metadata and exit code of your SSH job.",
+    _job_tool("get_job", "Read the current status, metadata and exit code of your SSH job "
+              "immediately; use wait_job to wait for completion.",
               GetJobRequest, read_only=True),
+    _job_tool("wait_job",
+              "Wait up to wait_seconds (default 60, max 900) for your SSH job or file "
+              "transfer to reach a terminal state, then return its status snapshot. "
+              "Returns at once if already terminal; wait.completed=false means the job "
+              "is still running and unchanged. Waiting never cancels or alters the job "
+              "and uses no SSH connection. Page output with get_job_output.",
+              WaitJobRequest, read_only=True),
     _job_tool("get_job_output", "Page through bounded stdout/stderr from your SSH job.",
               GetJobOutputRequest, read_only=True),
     _job_tool("list_jobs", "Search retained jobs using filters and opaque cursor pagination.",
@@ -272,7 +283,7 @@ FILE_TOOLS.append(_job_tool(
     "Transfer a file from one approved SSH host to another through the server's "
     "bounded memory only; no file contents reach the MCP client, tools or audit. "
     "Supports independent root access, atomic create/overwrite and SHA-256 "
-    "preconditions. A large transfer continues asynchronously; poll get_job, "
+    "preconditions. A large transfer continues asynchronously; use wait_job, "
     "cancel with cancel_job. An uncertain result is never safe to retry blindly.",
     TransferFileRequest, read_only=False,
 ))
@@ -930,6 +941,36 @@ def create_mcp_server(*, job_registry: dict | None = None,
                     for field in ("actor", "agent", "agent_key", "client_id"):
                         item.pop(field, None)
                     return _result({"job": item}) if item is not None else _error("Job unavailable")
+                if params.name == "wait_job":
+                    query = WaitJobRequest.model_validate(arguments)
+                    first = history.detail(query.job_id)
+                    if first is None or first.get("actor") != actor:
+                        return _error("Job unavailable")
+                    if first.get("record_kind") == "batch":
+                        return _error("Use get_batch for command batches")
+
+                    def read_owned() -> dict[str, Any] | None:
+                        assert history is not None
+                        current = history.detail(query.job_id)
+                        return (current if current is not None
+                                and current.get("actor") == actor else None)
+
+                    try:
+                        item, completed, waited = await wait_for_terminal(
+                            read_owned, jobs.store.notifier, query.job_id,
+                            query.wait_seconds,
+                        )
+                    except WaiterCapacityError:
+                        return _error("Too many concurrent job waits; retry or use get_job")
+                    if item is None:
+                        return _error("Job unavailable")
+                    for field in ("actor", "agent", "agent_key", "client_id"):
+                        item.pop(field, None)
+                    return _result({"job": item, "wait": {
+                        "completed": completed,
+                        "waited_seconds": round(waited, 3),
+                        "wait_seconds": query.wait_seconds,
+                    }})
                 if params.name == "get_job_output":
                     query = GetJobOutputRequest.model_validate(arguments)
                     detail = history.detail(query.job_id)

@@ -70,6 +70,7 @@ class ContractTests(unittest.TestCase):
             "execute_command",
             "get_job",
             "get_job_output",
+            "wait_job",
             "list_jobs",
             "get_job_stats",
             "cancel_job",
@@ -84,7 +85,7 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(len(CONTRACTS_BY_NAME), len(expected))
         self.assertEqual(CONTRACT_VERSION, "2.0")
         self.assertEqual([t.read_only for t in CONTRACTS], [
-            True, True, False, True, True, True, True, False,
+            True, True, False, True, True, True, True, True, False,
             False, True, True, False,
             True, False, False, False, False, True,
         ])

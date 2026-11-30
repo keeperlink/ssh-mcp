@@ -15,6 +15,7 @@ from typing import Any
 
 from .conversation_access import conversation_id_context
 from .client_identity import client_id_context
+from .job_waiters import notify_store
 from .approval_status import approval_status_context
 
 KINDS = frozenset({"inspect", "read", "write", "patch", "patch_preview", "upload", "download", "transfer"})
@@ -226,6 +227,7 @@ class FileAudit:
             )
             if updated.rowcount != 1:
                 raise RuntimeError("File pre-execution audit cannot be finalized")
+        notify_store(self.store, "file_" + identifier)
 
     def reserve(self, actor: str, server: str, kind: str,
                 path: str, story_id: str | None) -> str:
@@ -284,6 +286,8 @@ class FileAudit:
             )
             if result.rowcount != 1:
                 raise RuntimeError("File approval audit cannot be finalized")
+        if denied:
+            notify_store(self.store, "file_" + identifier)
 
     def start(self, actor: str, server: str, kind: str, path: str,
               story_id: str | None, operation_id: str | None = None,
@@ -341,6 +345,7 @@ class FileAudit:
                            WHERE id=? AND status='queued'""",
                         (now, now, precreated_id),
                     )
+                notify_store(self.store, "file_" + precreated_id)
             raise ValueError("duplicate_operation") from None
         return identifier
 
@@ -409,6 +414,7 @@ class FileAudit:
                  json.dumps(safe_metadata, separators=(",", ":"))
                  if safe or transfer is not None else None, identifier),
             )
+        notify_store(self.store, "file_" + identifier)
 
     def get(self, actor: str, identifier: str) -> dict[str, Any] | None:
         with self.store._connect() as db:

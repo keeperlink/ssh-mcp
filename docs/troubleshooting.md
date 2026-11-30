@@ -70,7 +70,8 @@ network errors without reconciling their durable IDs.
   and target path/command permissions, rather than
   granting root as a workaround.
 - **Timeout, transport error, truncated output:** read
-  `get_job` and paged `get_job_output`. Differentiate
+  `get_job` (or `wait_job` for a running job) and paged
+  `get_job_output`. Differentiate
   known command exit, missing completion, output
   delivery failure and interrupted remote state.
 - **Unknown patch/upload outcome:** find the
