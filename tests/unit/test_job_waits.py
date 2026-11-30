@@ -272,6 +272,30 @@ class WaitTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(completed)
         self.assertEqual(item["status"], "succeeded")
 
+    async def test_disconnect_polling_does_not_reread_durable_state(self):
+        job_id = self.running()
+        reads = 0
+        polls = 0
+
+        def counted_read():
+            nonlocal reads
+            reads += 1
+            return self.history.detail(job_id)
+
+        async def connected() -> bool:
+            nonlocal polls
+            polls += 1
+            return False
+
+        item, completed, _ = await wait_for_terminal(
+            counted_read, self.store.notifier, job_id, 0.5,
+            recheck_seconds=60, disconnected=connected, disconnect_poll_seconds=0.02)
+        self.assertFalse(completed)
+        self.assertEqual(item["status"], "running")
+        self.assertGreater(polls, 10)
+        # Initial read, the post-registration reread and the deadline reread only.
+        self.assertLessEqual(reads, 3)
+
     def test_status_for_is_indexed_and_actor_scoped(self):
         job_id = self.running()
         audit = FileAudit(self.store)

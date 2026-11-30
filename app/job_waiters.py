@@ -118,15 +118,24 @@ async def wait_for_terminal(
             item = read()
             if item is None or item.get("status") not in NONTERMINAL:
                 return item, item is not None, time.monotonic() - started
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return item, False, time.monotonic() - started
-            timeout = min(remaining, recheck_seconds)
-            if disconnected is not None:
-                timeout = min(timeout, disconnect_poll_seconds)
-            try:
-                await asyncio.wait_for(event.wait(), timeout=timeout)
-            except asyncio.TimeoutError:
-                pass
-            if not event.is_set() and disconnected is not None and await disconnected():
-                return item, False, time.monotonic() - started
+            now = time.monotonic()
+            if now >= deadline:
+                return item, False, now - started
+            # Durable state is reread only on a notification, at the recheck
+            # interval or at the deadline. Disconnect polling in between is a
+            # cheap check of the HTTP connection and never touches SQLite.
+            next_read = min(deadline, now + recheck_seconds)
+            while not event.is_set():
+                slice_end = next_read
+                if disconnected is not None:
+                    slice_end = min(slice_end, time.monotonic() + disconnect_poll_seconds)
+                timeout = slice_end - time.monotonic()
+                if timeout > 0:
+                    try:
+                        await asyncio.wait_for(event.wait(), timeout=timeout)
+                    except asyncio.TimeoutError:
+                        pass
+                if event.is_set() or time.monotonic() >= next_read:
+                    break
+                if disconnected is not None and await disconnected():
+                    return item, False, time.monotonic() - started
