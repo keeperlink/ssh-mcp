@@ -567,6 +567,25 @@ class JobStore:
             ).fetchone()
         return self._summary(row) if row else None
 
+    def status_for(self, actor: str, history_id: str) -> str | None:
+        """Cheap indexed, actor-scoped status read for an active wait.
+
+        Uses the primary keys directly instead of the History view, whose
+        ``'file_' || id`` projection cannot use the file audit index.
+        """
+        with self._connect() as db:
+            if history_id.startswith("file_"):
+                row = db.execute(
+                    "SELECT status FROM file_operations WHERE id=? AND actor=?",
+                    (history_id[5:], actor),
+                ).fetchone()
+            else:
+                row = db.execute(
+                    "SELECT status FROM jobs WHERE id=? AND actor=?",
+                    (history_id, actor),
+                ).fetchone()
+        return str(row["status"]) if row is not None else None
+
     @staticmethod
     def _summary(row: sqlite3.Row) -> dict[str, Any]:
         return {

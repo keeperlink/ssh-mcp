@@ -11,17 +11,20 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
 # Status values that can still change. Every other History status is final.
 NONTERMINAL = frozenset({"awaiting_approval", "queued", "running"})
-DEFAULT_WAIT_SECONDS = 60
+# Below Claude Code's 60-second default first-byte limit, with transport headroom.
+DEFAULT_WAIT_SECONDS = 45
 MAX_WAIT_SECONDS = 900
 MAX_WAITERS = 256
 # A safety net only; a committed terminal write wakes waiters immediately.
 RECHECK_SECONDS = 10.0
+# How often an idle wait checks that its HTTP client is still connected.
+DISCONNECT_POLL_SECONDS = 1.0
 
 
 class WaiterCapacityError(RuntimeError):
@@ -90,12 +93,15 @@ async def wait_for_terminal(
     wait_seconds: float,
     *,
     recheck_seconds: float = RECHECK_SECONDS,
+    disconnected: Callable[[], Awaitable[bool]] | None = None,
+    disconnect_poll_seconds: float = DISCONNECT_POLL_SECONDS,
 ) -> tuple[dict[str, Any] | None, bool, float]:
     """Wait for a terminal durable state without altering the job.
 
     Returns ``(snapshot, completed, waited_seconds)``. ``snapshot`` is None if
     the record disappeared (for example, retention pruning). Cancellation of
-    the caller only ends the wait; the job itself is never touched.
+    the caller, or a reported client disconnect, only ends the wait and frees
+    its slot; the job itself is never touched.
     """
     started = time.monotonic()
     deadline = started + wait_seconds
@@ -115,7 +121,12 @@ async def wait_for_terminal(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return item, False, time.monotonic() - started
+            timeout = min(remaining, recheck_seconds)
+            if disconnected is not None:
+                timeout = min(timeout, disconnect_poll_seconds)
             try:
-                await asyncio.wait_for(event.wait(), timeout=min(remaining, recheck_seconds))
+                await asyncio.wait_for(event.wait(), timeout=timeout)
             except asyncio.TimeoutError:
                 pass
+            if not event.is_set() and disconnected is not None and await disconnected():
+                return item, False, time.monotonic() - started

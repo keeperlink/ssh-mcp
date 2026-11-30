@@ -241,6 +241,70 @@ class WaitTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(completed)
         self.assertEqual(item["status"], "succeeded")
 
+    async def test_client_disconnect_ends_wait_and_frees_slot(self):
+        job_id = self.running()
+        state = {"gone": False}
+
+        async def disconnected() -> bool:
+            return state["gone"]
+
+        asyncio.get_running_loop().call_later(0.1, state.update, {"gone": True})
+        started = time.monotonic()
+        item, completed, _ = await self.wait(
+            job_id, 30, recheck_seconds=60, disconnected=disconnected,
+            disconnect_poll_seconds=0.05)
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertFalse(completed)
+        self.assertEqual(item["status"], "running")
+        self.assertEqual(self.store.notifier.active, 0)
+        self.assertEqual(self.store.get(ACTOR, job_id)["status"], "running")
+
+    async def test_connected_client_still_receives_completion(self):
+        job_id = self.running()
+
+        async def connected() -> bool:
+            return False
+
+        asyncio.get_running_loop().call_later(0.1, lambda: self.store.finish(job_id, "succeeded"))
+        item, completed, _ = await self.wait(
+            job_id, 10, recheck_seconds=60, disconnected=connected,
+            disconnect_poll_seconds=0.02)
+        self.assertTrue(completed)
+        self.assertEqual(item["status"], "succeeded")
+
+    def test_status_for_is_indexed_and_actor_scoped(self):
+        job_id = self.running()
+        audit = FileAudit(self.store)
+        file_id = audit.start(ACTOR, "demo-node-a", "transfer", "/srv/a.bin", None)
+        self.assertEqual(self.store.status_for(ACTOR, job_id), "running")
+        self.assertEqual(self.store.status_for(ACTOR, "file_" + file_id), "running")
+        self.assertIsNone(self.store.status_for("client:other", job_id))
+        self.assertIsNone(self.store.status_for("client:other", "file_" + file_id))
+        self.assertIsNone(self.store.status_for(ACTOR, "missing-job"))
+        with self.store._connect() as db:
+            for table in ("jobs", "file_operations"):
+                plan = " ".join(str(row[-1]) for row in db.execute(
+                    f"EXPLAIN QUERY PLAN SELECT status FROM {table} WHERE id=? AND actor=?",
+                    ("x", ACTOR)))
+                self.assertNotIn("SCAN", plan, table)
+
+    def test_wait_response_schema_accepts_real_relay_and_preview_records(self):
+        from app.contracts import WaitJobResponse
+        audit = FileAudit(self.store)
+        identifier = audit.start(ACTOR, "demo-node-b", "transfer", "/srv/b.bin", None)
+        audit.finish(identifier, "succeeded", byte_count=4, outcomes=[
+            {"path": "/srv/a.txt", "status": "applicable", "bytes": 1},
+            {"path": "/srv/b.txt", "status": "unchanged", "bytes": 0},
+        ], transfer={"direction": "relay", "source_server": "demo-node-a",
+                     "dest_server": "demo-node-b", "source_path": "/srv/a.bin",
+                     "dest_path": "/srv/b.bin", "source_privileged": False,
+                     "dest_privileged": False, "size": 4, "mode": "create"})
+        item = self.history.detail("file_" + identifier)
+        for field in ("actor", "agent", "agent_key", "client_id"):
+            item.pop(field, None)
+        WaitJobResponse.model_validate({"job": item, "wait": {
+            "completed": True, "waited_seconds": 0.0, "wait_seconds": 45}})
+
     async def test_waiter_capacity_is_bounded(self):
         notifier = CompletionNotifier(max_waiters=1)
         with notifier.subscribe("job-a"):
@@ -266,7 +330,7 @@ class WaitTests(unittest.IsolatedAsyncioTestCase):
 
 class WaitContractTests(unittest.TestCase):
     def test_duration_bounds(self):
-        self.assertEqual(WaitJobRequest(job_id="abcdefgh").wait_seconds, 60)
+        self.assertEqual(WaitJobRequest(job_id="abcdefgh").wait_seconds, 45)
         self.assertEqual(WaitJobRequest(job_id="abcdefgh",
                                         wait_seconds=MAX_WAIT_SECONDS).wait_seconds, 900)
         for invalid in (0, -1, MAX_WAIT_SECONDS + 1, 1.5, "60"):

@@ -491,15 +491,21 @@ class JobSummary(BaseModel):
 
 class FileHistoryOutcome(BaseModel):
     path: str
-    status: Literal["applied", "failed", "not_attempted"]
+    status: Literal["applied", "failed", "not_attempted", "applicable", "unchanged"]
     bytes: int
     error_code: str | None = None
 
 
 class TransferHistoryMetadata(BaseModel):
     """Only safe, fixed metadata in the read-only SSH audit history."""
-    direction: Literal["upload", "download"]
+    direction: Literal["upload", "download", "relay"]
     mode: Literal["create", "overwrite"] | None = None
+    source_server: str | None = None
+    dest_server: str | None = None
+    source_path: str | None = None
+    dest_path: str | None = None
+    source_privileged: bool | None = None
+    dest_privileged: bool | None = None
     size: int | None = None
     offset: int | None = None
     next_offset: int | None = None

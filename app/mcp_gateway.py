@@ -162,7 +162,7 @@ JOB_TOOLS = [
               "immediately; use wait_job to wait for completion.",
               GetJobRequest, read_only=True),
     _job_tool("wait_job",
-              "Wait up to wait_seconds (default 60, max 900) for your SSH job or file "
+              "Wait up to wait_seconds (default 45, max 900) for your SSH job or file "
               "transfer to reach a terminal state, then return its status snapshot. "
               "Returns at once if already terminal; wait.completed=false means the job "
               "is still running and unchanged. Waiting never cancels or alters the job "
@@ -949,20 +949,25 @@ def create_mcp_server(*, job_registry: dict | None = None,
                     if first.get("record_kind") == "batch":
                         return _error("Use get_batch for command batches")
 
-                    def read_owned() -> dict[str, Any] | None:
-                        assert history is not None
-                        current = history.detail(query.job_id)
-                        return (current if current is not None
-                                and current.get("actor") == actor else None)
+                    def read_status() -> dict[str, Any] | None:
+                        # Indexed status-only rechecks; the full snapshot is
+                        # read once below.
+                        assert jobs is not None
+                        status = jobs.store.status_for(actor, query.job_id)
+                        return {"status": status} if status is not None else None
 
+                    http_request = _ctx.request if _ctx is not None else None
                     try:
-                        item, completed, waited = await wait_for_terminal(
-                            read_owned, jobs.store.notifier, query.job_id,
+                        state, completed, waited = await wait_for_terminal(
+                            read_status, jobs.store.notifier, query.job_id,
                             query.wait_seconds,
+                            disconnected=(http_request.is_disconnected
+                                          if isinstance(http_request, Request) else None),
                         )
                     except WaiterCapacityError:
                         return _error("Too many concurrent job waits; retry or use get_job")
-                    if item is None:
+                    item = history.detail(query.job_id) if state is not None else None
+                    if item is None or item.get("actor") != actor:
                         return _error("Job unavailable")
                     for field in ("actor", "agent", "agent_key", "client_id"):
                         item.pop(field, None)
