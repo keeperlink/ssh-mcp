@@ -12,6 +12,61 @@ inventory, deployment environment and OAuth issuer must have been checked
 independently against the approved deployed configuration. The utility reads
 the inventory but **does not validate its digital signature**.
 
+
+## First-time independent enrollment
+
+Use `ssh-mcp-secrets init` on the reviewed administration workstation in a
+trusted real terminal, not through automation. Unlike rotation, this command
+requires no existing credential file. Obtain the independently approved signed
+inventory and verify its provenance and SHA-256 before running the utility;
+it does not verify the signature itself. Prepare an operator-owned mode-0700
+parent directory. The output directory must not exist, even if empty.
+
+```sh
+ssh-mcp-secrets init \
+  --output-dir /private/operator/enrollment/new-instance \
+  --inventory /private/operator/approved/inventory.json \
+  --expected-inventory-sha256 VERIFIED_INVENTORY_SHA256 \
+  --deployment lab --issuer https://demo.example.org \
+  --metrics-file /private/operator/metrics/bearer-token \
+  --sudo-host demo-node-a
+```
+
+The token file must be an owner-only regular single-link file (0600) in an
+operator-owned 0700 directory. For an existing protected Jenkins deployment
+token, root may use `--jenkins-metrics-file` instead: the existing trusted
+deployment/scope directories and root:1000 0640 file rules apply. The token
+is read locally and trimmed as a bearer credential, never printed or changed.
+Verify that it belongs to the intended instance; the utility cannot infer
+environment ownership from a token filename.
+
+The utility confirms the new OAuth and Console passwords and each explicitly
+selected sudo password using hidden input. Repeat `--sudo-host` for approved
+privileged aliases; omit it to enroll no sudo credentials. Credentials must
+be distinct. It generates an independent signing key, SSH Ed25519 identity,
+and Console generation; only the sealed-v2 revision and the corresponding SSH
+public key are written. Retain the prompted passwords separately in the
+operator's approved password manager. Use different passwords for every
+instance; the utility cannot compare secrets in other environments.
+
+The resulting directory contains `ssh-mcp-secrets` and `identity.pub`, both
+mode 0600. The complete bundle is staged and published together; a pre-existing
+destination is never intentionally replaced. If interrupted, inspect the
+private destination and any initialization staging directory before retrying.
+Exit code 2 means publication may have occurred; never retry blindly. Retire
+incomplete or obsolete artifacts through approved protected cleanup.
+
+The bundle is **offline preparation only**. Independently authorize the
+public-key enrollment on exactly the signed host accounts and setting each
+selected sudo password. Verify pinned host keys and password-required sudo.
+For Jenkins, hand off the verified sealed file to the correct absent
+host-scoped protected destination using the administrator's reviewed
+credential-file procedure (root:1000 0640, scope directory 0750); do not
+overwrite an existing credential or place the public key in that inventory.
+Separately approve provisioning, signed deployment, and authentication checks.
+No remote account, service or controller is changed by `init`.
+
+
 ## One-session full-fleet enrollment (optional)
 
 The reviewed full-fleet batch-handoff is an optional **initial enrollment**
