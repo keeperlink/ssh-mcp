@@ -62,7 +62,7 @@ def _private_dir(folder: Path) -> None:
 
 def _read_file(path: Path, *, private: bool, maximum: int = 65536,
                jenkins: bool = False) -> bytes:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     try:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
@@ -425,6 +425,8 @@ def main(argv: list[str] | None = None) -> int:
         sub.add_argument("--issuer", required=True)
         sub.add_argument("--operation", required=True, choices=_OPERATIONS)
         sub.add_argument("--host")
+    from ssh_mcp_secrets import init
+    init.add_arguments(actions.add_parser("init"))
     batch = actions.add_parser("batch-handoff")
     batch.add_argument("--jenkins-file", type=Path, required=True)
     batch.add_argument("--inventory", type=Path, required=True)
@@ -438,7 +440,19 @@ def main(argv: list[str] | None = None) -> int:
     batch.add_argument("--jenkins-container-file", required=True)
     args = parser.parse_args(argv)
     try:
-        if args.command == "batch-handoff":
+        if args.command == "init":
+            if not (sys.stdin.isatty() and sys.stderr.isatty()):
+                raise RotationError("Trusted interactive terminal required for credential entry")
+            init.initialize(
+                output_dir=args.output_dir, inventory=args.inventory,
+                expected_inventory=args.expected_inventory_sha256,
+                deployment=args.deployment, issuer=args.issuer,
+                metrics_file=args.metrics_file or args.jenkins_metrics_file,
+                jenkins_metrics=args.jenkins_metrics_file is not None,
+                sudo_hosts=args.sudo_host,
+            )
+            print("INIT=PASS; protected bundle prepared; enroll hosts and deploy separately")
+        elif args.command == "batch-handoff":
             if not (sys.stdin.isatty() and sys.stderr.isatty()):
                 raise RotationError("Trusted interactive terminal required for credential entry")
             from ssh_mcp_secrets.batch import batch_handoff

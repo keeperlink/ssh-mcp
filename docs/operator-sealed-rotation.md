@@ -12,6 +12,91 @@ inventory, deployment environment and OAuth issuer must have been checked
 independently against the approved deployed configuration. The utility reads
 the inventory but **does not validate its digital signature**.
 
+
+## First-time independent enrollment
+
+Use `ssh-mcp-secrets init` on the reviewed administration workstation in a
+trusted real terminal, not through automation. Unlike rotation, this command
+requires no existing credential file. Obtain the independently approved signed
+inventory and verify its provenance and SHA-256 before running the utility;
+it does not verify the signature itself. Prepare an operator-owned mode-0700
+parent directory under trusted owner-controlled ancestors; symlinked or
+unsafe writable ancestors are rejected. The output directory must not exist,
+even if empty. The inventory must be UTF-8 JSON without a byte-order mark.
+
+```sh
+ssh-mcp-secrets init \
+  --output-dir /private/operator/enrollment/new-instance \
+  --inventory /private/operator/approved/inventory.json \
+  --expected-inventory-sha256 VERIFIED_INVENTORY_SHA256 \
+  --deployment lab --issuer https://demo.example.org \
+  --metrics-file /private/operator/metrics/bearer-token \
+  --sudo-host demo-node-a
+```
+
+The token file must be an owner-only regular single-link file (0600) in an
+operator-owned 0700 directory. For an existing protected Jenkins deployment
+token, root may use `--jenkins-metrics-file` instead: the existing trusted
+deployment/scope directories and root:1000 0640 file rules apply. The token
+is read locally and trimmed as a bearer credential, never printed or changed.
+Verify that it belongs to the intended instance; the utility cannot infer
+environment ownership from a token filename.
+
+The utility confirms the new OAuth and Console passwords and each explicitly
+selected sudo password using hidden input. Repeat `--sudo-host` for approved
+privileged aliases; omit it to enroll no sudo credentials. Credentials must
+be distinct; select at most one alias per SSH endpoint/account. The issuer
+must be an HTTPS origin. The new OAuth password must fit a 4096-byte
+URL-encoded budget and contain no line breaks, leaving room for authorization
+form metadata. It generates an independent signing key, SSH Ed25519 identity,
+and Console generation; only the sealed-v2 revision and the corresponding SSH
+public key are written. Retain the prompted passwords separately in the
+operator's approved password manager. Use different passwords for every
+instance; the utility cannot compare secrets in other environments.
+
+The resulting directory contains `ssh-mcp-secrets` and `identity.pub`, both
+mode 0600. The complete bundle is staged and published together by Linux
+atomic no-replace rename; unsupported filesystems fail closed. A pre-existing
+destination is never replaced. If interrupted, inspect the
+private destination and any initialization staging directory before retrying.
+Exit code 2 means publication may have occurred; never retry blindly. Retire
+incomplete or obsolete artifacts through approved protected cleanup.
+
+The bundle is **offline preparation only**. Independently authorize the
+public-key enrollment on exactly the signed host accounts and setting each
+selected sudo password. Verify pinned host keys and password-required sudo.
+For Jenkins, use a separately approved create-only handoff:
+
+1. Retain independent administrative/recovery access, verify the intended
+   controller bind mount and scope, and hold all affected provisioning and
+   deployment jobs until the new revision and bindings are verified.
+2. In an operator-controlled root terminal, confirm the destination is absent
+   (including dangling links), the deployment and scope directories are
+   root:1000 mode 0750 and the source is an owner-only regular single-link
+   file. Prepare a root:1000 mode-0640 candidate on the same filesystem in a
+   protected staging location outside the scanned credential inventory. Verify
+   its digest against the prepared file. Publish using an atomic create-only
+   operation (no-replace rename or exclusive hard-link creation followed by
+   removal of the staging link); never use an overwriting copy or rename.
+   Sync the file and parent directory; confirm the final file has one link,
+   the required owner/mode and the exact prepared digest.
+3. Independently verify the controller-visible regular file's digest and
+   scope through the approved bind mount. Keep the public key outside the
+   controller credential inventory. Provision, sign, deploy and authenticate
+   only with separate approval; release the job hold only after reconciliation.
+4. If enrollment stops partway through, keep the hold in place and inspect
+   actual host and controller state. Revoke only the newly enrolled public
+   key, withdraw the new sudo grant or restore the prior account state using
+   independent administrative access, and remove the newly created controller
+   file only after verifying its digest and ownership. If provisioning or
+   deployment already occurred, restore the prior approved bindings and
+   runtime revision using their rollback procedures, then verify consumers.
+   Retain the protected offline bundle until recovery is complete; dispose
+   of unused credential material through approved cleanup.
+
+No remote account, service or controller is changed by `init`.
+
+
 ## One-session full-fleet enrollment (optional)
 
 The reviewed full-fleet batch-handoff is an optional **initial enrollment**
