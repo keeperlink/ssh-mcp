@@ -5,8 +5,11 @@ from contextlib import redirect_stdout, redirect_stderr
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -85,7 +88,8 @@ class InitTests(unittest.TestCase):
         self.dest.rmdir()
         for bad in ({"expected_inventory": "0" * 64}, {"expected_inventory": "bad"},
                     {"sudo_hosts": ["missing"]}, {"sudo_hosts": ["demo-node-a", "demo-node-a"]},
-                    {"output_dir": Path("relative")}, {"issuer": "http://example.org"}):
+                    {"output_dir": Path("relative")}, {"issuer": "http://example.org"},
+                    {"issuer": "http://localhost"}):
             with self.subTest(bad=bad), self.assertRaises(cli.RotationError):
                 self.init(**bad)
         self.assertFalse(self.dest.exists())
@@ -165,18 +169,18 @@ class InitTests(unittest.TestCase):
         self.assertEqual(json.loads((self.dest / "ssh-mcp-secrets").read_bytes())["sealed_sudo"], {})
 
     def test_rename_failure_and_postpublication_uncertainty(self):
-        with patch.object(init.os, "rename", side_effect=OSError("synthetic rename failure")):
+        with patch.object(init, "_rename_no_replace", side_effect=OSError("synthetic rename failure")):
             with self.assertRaises(OSError):
                 self.init()
         self.assertFalse(self.dest.exists())
-        original = cli._sync
+        original = os.fsync
 
-        def fail_after_publish(path):
-            if path == self.root:
+        def fail_after_publish(fd):
+            if os.path.samestat(os.fstat(fd), self.root.stat()):
                 raise OSError("synthetic fsync failure")
-            original(path)
+            original(fd)
 
-        with patch.object(cli, "_sync", side_effect=fail_after_publish):
+        with patch.object(init.os, "fsync", side_effect=fail_after_publish):
             with self.assertRaises(cli.CommitUncertain):
                 self.init()
         self.assertTrue((self.dest / "ssh-mcp-secrets").is_file())
@@ -185,7 +189,91 @@ class InitTests(unittest.TestCase):
         with patch.object(init.os, "geteuid", return_value=1001):
             with self.assertRaises(cli.RotationError):
                 init._metrics(self.metrics, jenkins=True)
+        scope = self.root / "deployment" / "demo-node-a"
+        scope.mkdir(parents=True, mode=0o750)
+        scope.parent.chmod(0o750)
+        token = scope / "metrics"
+        token.write_text(METRICS + "\n")
+        token.chmod(0o640)
+        # Synthetic controller ownership checks: exercise real descriptor
+        # traversal while mocking only the controller-specific identity gate.
         with patch.object(init.os, "geteuid", return_value=0), \
-             patch("ssh_mcp_secrets.batch._trusted_jenkins", return_value=(METRICS + "\n").encode()) as read:
-            self.assertEqual(init._metrics(self.metrics, jenkins=True), METRICS)
-            read.assert_called_once_with(self.metrics)
+             patch("ssh_mcp_secrets.batch._check_jenkins_dir_info") as check, \
+             patch.object(init, "_directory", wraps=init._directory) as directory, \
+             patch.object(init, "_read_at", return_value=(METRICS + "\n").encode()) as read:
+            # The actual test directory belongs to the unprivileged test runner;
+            # mock ownership only in fstat for this synthetic controller test.
+            actual = os.fstat
+            def as_root(fd):
+                info = actual(fd)
+                values = list(info)
+                values[4] = 0
+                values[5] = 1000
+                return os.stat_result(values)
+            with patch.object(init.os, "fstat", side_effect=as_root):
+                self.assertEqual(init._metrics(token, jenkins=True), METRICS)
+            self.assertEqual(check.call_count, 2)
+            self.assertEqual(directory.call_count, 2)
+            self.assertTrue(read.call_args.kwargs["jenkins"])
+
+    def test_help_and_plan_do_not_import_managed_configuration(self):
+        env = dict(os.environ, MCP_CONFIG_FILE="/synthetic/nonexistent")
+        run = subprocess.run([sys.executable, "-c",
+            "import sys; from ssh_mcp_secrets.cli import main; "
+            "assert 'app.config' not in sys.modules; "
+            "sys.argv=['ssh-mcp-secrets','--help']; "
+            "try_exit = False; "
+            "exec('try:\\n main()\\nexcept SystemExit as exc:\\n assert exc.code == 0'); "
+            "assert 'app.config' not in sys.modules"],
+            env=env, capture_output=True, check=False, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr.decode())
+
+    def test_duplicate_remote_accounts_rejected_before_prompts(self):
+        self.inventory.write_text(json.dumps({"version": 1, "hosts": [
+            HOST, dict(HOST, alias="demo-node-b", address=HOST["address"].upper())]}))
+        with patch.object(cli.getpass, "getpass") as prompt:
+            with self.assertRaises(cli.RotationError):
+                init.initialize(**self.args(sudo_hosts=["demo-node-a", "demo-node-b"]))
+            prompt.assert_not_called()
+
+    def test_browser_form_limit(self):
+        oversized = "é" * 700
+        with patch.object(cli.getpass, "getpass", side_effect=[oversized, oversized]):
+            with self.assertRaises(cli.RotationError):
+                init.initialize(**self.args())
+        self.assertFalse(self.dest.exists())
+
+    def test_inventory_requires_exact_utf8_and_trusted_mode(self):
+        raw = json.dumps({"version": 1, "hosts": [HOST]})
+        for encoding in ("utf-16", "utf-16-le", "utf-32", "utf-8-sig"):
+            self.inventory.write_bytes(raw.encode(encoding))
+            with self.subTest(encoding=encoding), self.assertRaises(ValueError):
+                self.init()
+        self.inventory.write_text(raw)
+        self.inventory.chmod(0o666)
+        with self.assertRaises(cli.RotationError):
+            self.init()
+        self.inventory.chmod(0o600)
+
+    def test_writable_ancestor_and_parent_replacement_rejected(self):
+        ancestor = self.root / "writable"
+        ancestor.mkdir()
+        ancestor.chmod(0o777)
+        child = ancestor / "private"
+        child.mkdir(mode=0o700)
+        with self.assertRaises(cli.RotationError):
+            self.init(output_dir=child / "new")
+        # A same-owner directory move is detected via the pinned parent inode.
+        parent = self.root / "parent"
+        parent.mkdir(mode=0o700)
+        original = init._prepare
+        def move(*args, **kwargs):
+            value = original(*args, **kwargs)
+            parent.rename(self.root / "old")
+            parent.mkdir(mode=0o700)
+            return value
+        with patch.object(init, "_prepare", side_effect=move):
+            with self.assertRaises(cli.RotationError):
+                self.init(output_dir=parent / "new")
+        self.assertEqual(list(parent.iterdir()), [])
+        self.assertEqual(list((self.root / "old").iterdir()), [])
