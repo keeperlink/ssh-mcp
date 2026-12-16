@@ -904,7 +904,8 @@ def _approval_icon(kind: str) -> str:
 
 def _agent_options(names: Mapping[str, str] | None = None) -> list[str]:
     signed = {name for name, definition in config.MCP_CLIENTS.items()
-              if any(not cid.startswith("dcr_") for cid in definition["identities"])}
+              if any(not cid.startswith("dcr_") for cid in
+                     [*definition["identities"], *definition.get("external_identities", [])])}
     return sorted(signed | set((approved_dcr_names() if names is None else names).values()),
                   key=str.casefold)
 

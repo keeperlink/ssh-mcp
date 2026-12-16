@@ -46,15 +46,18 @@ Never mount two service instances to the same database.
 | Key | Behavior |
 | --- | --- |
 | `MCP_LOG_LEVEL` | Application logging level in environment-file mode (default INFO) |
-| `MCP_ISSUER` | Public HTTPS origin, without path/trailing slash; resource equals issuer + `/mcp` |
+| `MCP_ISSUER` | Local public HTTPS origin, without path/trailing slash; resource equals origin + `/mcp` |
+| `MCP_OAUTH_MODE` | `builtin` (default) or `external`, mutually exclusive |
+| `MCP_EXTERNAL_ISSUER` | External HTTPS OIDC issuer, including any realm path; external mode only |
+| `MCP_EXTERNAL_ALLOWED_SUBJECTS` | Comma-separated immutable external subject IDs; external mode only |
 | `MCP_ALLOWED_HOSTS` | Explicit public host plus private localhost health checks |
 | `MCP_ALLOWED_ORIGINS` | Initial trusted HTTP Origins; active consented clients add exact approved callback origins, which persist in OAuth sessions |
 | `MCP_CIMD_CLIENT_ID` | Standalone offline fallback client identity; managed signed service derives it from clients |
 | `MCP_ALLOWED_REDIRECT_URIS` | Standalone offline fallback redirects; managed service derives them from clients |
 | `MCP_CIMD_VALIDATE_REMOTE` | Keep `true` for dynamic HTTPS CIMD discovery; disabling enforces the single configured legacy client |
-| `MCP_DCR_ENABLED` | Default `true`: enable RFC 7591 public-client DCR; managed signed service optional `oauth.dcr_enabled` toggles this feature independently of CIMD |
-| `MCP_LOGIN_KEY` | Independent 32+ char OAuth login credential |
-| `MCP_TOKEN_SIGNING_SECRET` | Different 32+ char JWT signing secret |
+| `MCP_DCR_ENABLED` | Built-in mode only; default `true`: enable RFC 7591 public-client DCR; managed signed service optional `oauth.dcr_enabled` toggles this feature independently of CIMD |
+| `MCP_LOGIN_KEY` | Independent 32+ char OAuth login credential (built-in only) |
+| `MCP_TOKEN_SIGNING_SECRET` | Different 32+ char JWT signing secret (built-in only) |
 | `HISTORY_VIEWER_PASSWORD` | Different 16+ char operator-console password |
 | `MCP_SSH_TOOLS_ENABLED` + `SSH_EXECUTOR_ENABLED` | Both `true` to enable SSH methods |
 | `SSH_INVENTORY_FILE` | Absolute in-container JSON inventory path |
@@ -69,8 +72,59 @@ Never mount two service instances to the same database.
 Do **not** set legacy `SSH_JOBS_RETENTION_SECONDS` alongside
 `SSH_JOBS_RETENTION_MONTHS`. Weak/missing secrets and mismatched
 issuer/resource are startup failures; no anonymous SSH fallback is
-provided. Token expiration is fixed at 15 minutes, while operator
-authorization sessions have bounded absolute lifetimes.
+provided. Built-in token expiration is fixed at 15 minutes, while operator
+authorization sessions have bounded absolute lifetimes. External token/session policy is owned by the issuer.
+
+## External OAuth mode
+
+Use an external OpenID Connect issuer without replacing SSH-MCP's Console,
+inventory, audit, host or root approval policy. This mode accepts only
+verified external access tokens; built-in OAuth issuance, CIMD and DCR
+endpoints and dynamic session-derived Origins are disabled. Configure all
+permitted browser Origins explicitly; never use wildcard origins.
+
+For managed signed settings, replace the built-in `oauth` object with:
+
+```json
+{
+  "mode": "external",
+  "issuer": "https://identity.example.org/realms/agents",
+  "resource": "https://mcp.example.org/mcp",
+  "allowed_subjects": ["provider-immutable-subject-id"]
+}
+```
+
+The resource stays at the local public origin + `/mcp`. Its origin also
+remains the Console CSRF and sealed-sudo binding, independently of the
+external issuer. Use independently registered clients per agent, with the
+same dedicated resource audience. Add `external_identities` to the existing
+signed client entries; they are the explicit allowlist of verified `azp`
+values, not display-name-based authorization. Keep legacy `identities` for
+historical labels; they do not authorize external tokens. An external-only
+entry may use an empty legacy list:
+
+```json
+{
+  "Agent A": {
+    "identities": [],
+    "external_identities": ["mcp-agent-a"],
+    "conversation_id": {"sources": []}
+  }
+}
+```
+
+Standalone environment mode sets `MCP_OAUTH_MODE=external`,
+`MCP_ISSUER=https://mcp.example.org`, `MCP_RESOURCE=https://mcp.example.org/mcp`,
+`MCP_EXTERNAL_ISSUER=https://identity.example.org/realms/agents`,
+`MCP_EXTERNAL_ALLOWED_SUBJECTS=provider-immutable-subject-id` and
+`MCP_CLIENTS` to the JSON client registry above. Leave the built-in
+`MCP_LOGIN_KEY` and `MCP_TOKEN_SIGNING_SECRET` unset. In managed mode,
+retain the existing protected credential bundle during rollback; the
+runtime does not load its built-in login/signing credentials. Console,
+metrics, SSH private key and sealed sudo credentials remain independent.
+
+See [external provider setup and migration](oauth-clients.md#external-authorization-server)
+for the token contract, outage behavior, client setup and rollback.
 
 ## Signed client identities and conversation selectors
 
@@ -109,16 +163,20 @@ display name may group multiple exact IDs in History, but OAuth tokens, audit
 actors, host/root grants and revocation remain isolated per verified ID.
 Missing conversation selectors mean agent-wide grants. Conflicting configured
 sources fail closed, and unconfigured headers/metadata are ignored: **no global
-X-SSH-MCP-Conversation fallback**. The signed `clients` map is not an OAuth
-allowlist. The global `oauth.dcr_enabled` bool defaults to true.
+X-SSH-MCP-Conversation fallback**. In built-in mode the signed `clients` map is not an OAuth
+allowlist; external mode explicitly allowlists its `external_identities`. The global `oauth.dcr_enabled` bool defaults to true.
 
 ### Audit actor isolation and database upgrades
 
-The current release associates each audit record with the verified OAuth
+In built-in mode each audit record uses the verified OAuth
 `client_id`. Its authorization `actor` is
 `ssh-mcp-operator@SHA256(client_id)`, regardless of the client's display name.
 CIMD labels come from the signed `clients` registry; DCR labels come from
 operator-approved registration names. Neither provides authorization.
+External mode retains the verified client ID for attribution but hashes a
+structured tuple of mode, issuer, external subject and client into a separate
+actor, and namespaces the provider session ID by the same tuple. Existing
+actors, grants and history ownership are never silently migrated.
 
 The one-time historical audit-actor migrator is no longer distributed
 or invoked at startup. It is not part of current installation.

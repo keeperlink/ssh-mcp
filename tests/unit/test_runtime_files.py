@@ -30,6 +30,58 @@ def fixture_secret():
 
 
 class SignedConfigurationTests(unittest.TestCase):
+    def test_external_signed_mode_keeps_resource_origin_and_rollback_bundle(self):
+        original = fixture_secret()
+        resource_origin = self.settings["oauth"]["issuer"]
+        converted = from_legacy(
+            original, console_password=original["viewer_password"],
+            deployment=self.settings["environment"], issuer=resource_origin,
+            hosts={"demo-node-b": "gateway"},
+        )
+        self.settings["oauth"] = {
+            "mode": "external", "issuer": "https://id.example.org/realms/agents",
+            "resource": resource_origin + "/mcp", "allowed_subjects": ["test-user"],
+        }
+        entry = next(iter(self.settings["clients"].values()))
+        entry["external_identities"] = ["test-agent"]
+        self.write(self.config, self.settings)
+        self.write(self.secrets, converted, 0o600)
+        env = self.prepare()
+        self.assertEqual(env["MCP_OAUTH_MODE"], "external")
+        self.assertEqual(env["MCP_ISSUER"], resource_origin)
+        self.assertEqual(env["MCP_EXTERNAL_ISSUER"], self.settings["oauth"]["issuer"])
+        self.assertEqual(env["MCP_RESOURCE"], resource_origin + "/mcp")
+        self.assertEqual(env["MCP_EXTERNAL_ALLOWED_SUBJECTS"], "test-user")
+        self.assertEqual(env["MCP_TOKEN_SIGNING_SECRET"], "")
+        self.assertEqual(env["MCP_LOGIN_VERIFIER"], "null")
+        self.assertEqual(env["MCP_LOGIN_KEY"], "")
+        self.assertEqual(env["MCP_DCR_ENABLED"], "false")
+        self.assertEqual(env["HISTORY_VIEWER_GENERATION"], converted["viewer_generation"])
+        self.assertEqual(json.loads(self.secrets.read_text()), converted)
+
+    def test_external_signed_schema_fails_closed(self):
+        from app.runtime_files import _valid_settings
+        oauth = {
+            "mode": "external", "issuer": "https://id.example.org/realms/agents",
+            "resource": "https://mcp.example.org/mcp", "allowed_subjects": ["test-user"],
+        }
+        entry = next(iter(self.settings["clients"].values()))
+        entry["external_identities"] = ["test-agent"]
+        self.settings["oauth"] = oauth
+        _valid_settings(self.settings)
+        for overrides in (
+            {"mode": "unknown"}, {"issuer": "http://id.example.org"},
+            {"issuer": "https://id.example.org/?foo=bar"},
+            {"issuer": "https://id.example.org/"},
+            {"resource": "https://mcp.example.org/not-mcp"},
+            {"resource": "https://mcp.example.org/foo/mcp"},
+            {"allowed_subjects": []}, {"allowed_subjects": ["a", "a"]},
+            {"allowed_subjects": ["a,b"]}, {"allowed_subjects": [123]},
+            {"dcr_enabled": True},
+        ):
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                _valid_settings({**self.settings, "oauth": {**oauth, **overrides}})
+
     def test_v2_secrets_emit_only_verifiers_and_seal_sudo(self):
         original = {**fixture_secret(), "sudo_passwords": {"demo-node-b": "synthetic-sudo-value"}}
         converted = from_legacy(

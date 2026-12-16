@@ -53,6 +53,8 @@ from .binary_probe import BinaryProbeError, BinaryProbeRequest, probe_exchange
 from .history import HistoryStore
 from .operational import service_status, service_version
 from .oauth import OAuthTokenVerifier, _supported_scopes, client_audit_actor, ActiveOrigins
+from .external_oauth import ExternalTokenVerifier
+from .client_registry import external_client_ids
 from .ssh_executor import ReadinessDenied, SSHDenied, SSHExecutor
 
 LOGGER = logging.getLogger(__name__)
@@ -544,7 +546,12 @@ def create_mcp_server(*, job_registry: dict | None = None,
 
         # The signed operator subject is mandatory for every host/tool method.
         # Client-specific actor partitioning applies only after this gate.
-        actor = client_audit_actor(token.client_id)
+        if config.MCP_OAUTH_MODE == "external":
+            actor = (token.claims or {}).get("actor")
+            if not isinstance(actor, str):
+                return _error("SSH tool requires a verified external identity")
+        else:
+            actor = client_audit_actor(token.client_id)
         arguments = dict(params.arguments or {})
         if params.name == "transfer_file":
             return await _transfer_tool(_ctx, arguments, actor, token)
@@ -1104,8 +1111,9 @@ def create_mcp_server(*, job_registry: dict | None = None,
         on_list_tools=list_tools,
         on_call_tool=call_tool,
     )
+    external = config.MCP_OAUTH_MODE == "external"
     auth = AuthSettings(
-        issuer_url=MCP_ISSUER,
+        issuer_url=config.MCP_EXTERNAL_ISSUER if external else MCP_ISSUER,
         resource_server_url=MCP_RESOURCE,
         required_scopes=_supported_scopes(),
         validate_token_resource=True,
@@ -1117,13 +1125,20 @@ def create_mcp_server(*, job_registry: dict | None = None,
     )
     # Retain signed static Origins while dynamically checking live OAuth
     # sessions for other authorized clients, including revocation and expiry.
-    security.allowed_origins = ActiveOrigins(security.allowed_origins)
+    if not external:
+        security.allowed_origins = ActiveOrigins(security.allowed_origins)
+    verifier = (ExternalTokenVerifier(
+        issuer=config.MCP_EXTERNAL_ISSUER, resource=MCP_RESOURCE,
+        subjects=config.MCP_EXTERNAL_ALLOWED_SUBJECTS,
+        clients=external_client_ids(config.MCP_CLIENTS), scopes=_supported_scopes(),
+        operator=config.MCP_OPERATOR_SUBJECT,
+    ) if external else OAuthTokenVerifier())
     mcp_app = server.streamable_http_app(
         streamable_http_path="/mcp",
         json_response=True,
         stateless_http=True,
         transport_security=security,
         auth=auth,
-        token_verifier=OAuthTokenVerifier(),
+        token_verifier=verifier,
     )
     return server, mcp_app

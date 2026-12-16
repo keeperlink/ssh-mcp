@@ -7,10 +7,10 @@ import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from .control import LEVELS
-from .client_registry import clients_from_environment, labels, offline_client
+from .client_registry import clients_from_environment, external_client_ids, labels, offline_client
 from .sealed_credentials import validate_token_verifier, validate_verifier
 
 # Production mounts are all-or-nothing. Lab environment-file mode remains
@@ -53,6 +53,11 @@ _IMAGE_VERSION = Path("/usr/local/share/ssh-mcp/version")
 MCP_SERVICE_VERSION = os.getenv("MCP_SERVICE_VERSION") or (
     _IMAGE_VERSION.read_text("utf-8").strip() if _IMAGE_VERSION.is_file() else ""
 )
+# MCP_ISSUER remains the local public origin, including Console CSRF and
+# sealed credential bindings. External authentication has its own issuer.
+MCP_OAUTH_MODE = os.getenv("MCP_OAUTH_MODE", "builtin")
+MCP_EXTERNAL_ISSUER = os.getenv("MCP_EXTERNAL_ISSUER", "")
+MCP_EXTERNAL_ALLOWED_SUBJECTS = _csv_env("MCP_EXTERNAL_ALLOWED_SUBJECTS")
 MCP_ISSUER = os.getenv("MCP_ISSUER", "").rstrip("/")
 MCP_RESOURCE = os.getenv("MCP_RESOURCE", f"{MCP_ISSUER}/mcp").rstrip("/")
 MCP_SCOPES = ["mcp.access"]
@@ -63,7 +68,8 @@ MCP_SESSION_LIFETIMES = (3600, 28800, 86400, 604800, 2592000)
 MCP_SESSION_TTL_DEFAULT = int(os.getenv("MCP_SESSION_TTL_DEFAULT", "86400"))
 MCP_ACCESS_TOKEN_TTL = int(os.getenv("MCP_ACCESS_TOKEN_TTL", "900"))
 MCP_AUTH_CODE_TTL = int(os.getenv("MCP_AUTH_CODE_TTL", "300"))
-MCP_CLIENTS = clients_from_environment(os.getenv("MCP_CLIENTS", "{}"))
+MCP_CLIENTS = clients_from_environment(os.getenv("MCP_CLIENTS", "{}"),
+                                       external=MCP_OAUTH_MODE == "external")
 _OFFLINE = offline_client(MCP_CLIENTS)
 MCP_CIMD_CLIENT_ID = (_OFFLINE[0] if _OFFLINE else os.getenv("MCP_CIMD_CLIENT_ID", "https://chatgpt.com/oauth/client.json"))
 MCP_CLIENT_LABELS = labels(MCP_CLIENTS)
@@ -155,13 +161,34 @@ def validate_mcp_config() -> None:
         raise RuntimeError("MCP_ENVIRONMENT must be lab or production")
     if not _valid_service_version(MCP_SERVICE_VERSION):
         raise RuntimeError("MCP_SERVICE_VERSION must be a release version or Git commit hash")
+    if MCP_OAUTH_MODE not in {"builtin", "external"}:
+        raise RuntimeError("Invalid OAuth mode")
+    external = MCP_OAUTH_MODE == "external"
+    if external:
+        from .external_oauth import https_origin
+        try:
+            https_origin(MCP_EXTERNAL_ISSUER)
+            https_origin(MCP_ISSUER)
+            if (urlsplit(MCP_ISSUER).path or MCP_EXTERNAL_ISSUER.endswith("/")
+                    or MCP_EXTERNAL_ISSUER == MCP_ISSUER
+                    or not external_client_ids(MCP_CLIENTS)
+                    or not 1 <= len(MCP_EXTERNAL_ALLOWED_SUBJECTS) <= 32
+                    or len(set(MCP_EXTERNAL_ALLOWED_SUBJECTS)) != len(MCP_EXTERNAL_ALLOWED_SUBJECTS)
+                    or any(not 1 <= len(sub) <= 256 or any(not 33 <= ord(c) <= 126 for c in sub)
+                           for sub in MCP_EXTERNAL_ALLOWED_SUBJECTS)):
+                raise ValueError("Incomplete external OAuth configuration")
+        except ValueError as exc:
+            raise RuntimeError("Invalid external OAuth settings") from exc
+    elif MCP_EXTERNAL_ISSUER or MCP_EXTERNAL_ALLOWED_SUBJECTS or external_client_ids(MCP_CLIENTS):
+        raise RuntimeError("External OAuth settings require external mode")
     if MCP_MANAGED_SECRETS_VERSION not in ("", "2"):
         raise RuntimeError("Unsupported managed secret revision")
     if MCP_MANAGED_SECRETS_VERSION == "2":
         if (MCP_LOGIN_KEY or os.getenv("HISTORY_VIEWER_PASSWORD")
                 or os.getenv("MCP_METRICS_TOKEN")):
             raise RuntimeError("Sealed mode must not load plaintext login or metrics credentials")
-        validate_verifier(MCP_LOGIN_VERIFIER)
+        if not external:
+            validate_verifier(MCP_LOGIN_VERIFIER)
         validate_verifier(HISTORY_VIEWER_VERIFIER)
         validate_token_verifier(MCP_METRICS_VERIFIER)
         if re.fullmatch("[0-9a-f]{32}", HISTORY_VIEWER_GENERATION) is None:
@@ -169,14 +196,15 @@ def validate_mcp_config() -> None:
         if not SEALED_RUNTIME_READY:
             raise RuntimeError("Sealed runtime activation disabled")
         _verify_sealed_database()
-    elif len(MCP_LOGIN_KEY) < 32:
+    elif not external and len(MCP_LOGIN_KEY) < 32:
         raise RuntimeError("MCP_LOGIN_KEY must contain at least 32 characters")
-    if len(MCP_TOKEN_SIGNING_SECRET) < 32:
+    if not external and len(MCP_TOKEN_SIGNING_SECRET) < 32:
         raise RuntimeError("MCP_TOKEN_SIGNING_SECRET must contain at least 32 characters")
     # Auth, signing, Console and metrics secrets must never share a value.
     # Managed signed config already enforces this; standalone env mode must too.
     if MCP_MANAGED_SECRETS_VERSION != "2":
-        credentials = [MCP_LOGIN_KEY, MCP_TOKEN_SIGNING_SECRET]
+        credentials = ([MCP_LOGIN_KEY, MCP_TOKEN_SIGNING_SECRET] if not external else
+                       [value for value in (MCP_LOGIN_KEY, MCP_TOKEN_SIGNING_SECRET) if value])
         if os.getenv("HISTORY_VIEWER_ENABLED", "false").lower() == "true":
             credentials.append(os.getenv("HISTORY_VIEWER_PASSWORD", ""))
         if os.getenv("MCP_METRICS_ENABLED", "false").lower() == "true":
@@ -187,9 +215,9 @@ def validate_mcp_config() -> None:
         raise RuntimeError("MCP_ISSUER must use HTTPS outside local development")
     if MCP_RESOURCE != f"{MCP_ISSUER}/mcp":
         raise RuntimeError("MCP_RESOURCE must exactly match issuer + /mcp")
-    if not 0 < MCP_AUTH_CODE_TTL <= 600 or (MCP_ACCESS_TOKEN_TTL != 900 or MCP_SESSION_TTL_DEFAULT not in MCP_SESSION_LIFETIMES):
+    if not external and (not 0 < MCP_AUTH_CODE_TTL <= 600 or (MCP_ACCESS_TOKEN_TTL != 900 or MCP_SESSION_TTL_DEFAULT not in MCP_SESSION_LIFETIMES)):
         raise RuntimeError("Invalid OAuth token lifetime")
-    if not MCP_CIMD_CLIENT_ID.startswith("https://") or not MCP_ALLOWED_REDIRECT_URIS:
+    if not external and (not MCP_CIMD_CLIENT_ID.startswith("https://") or not MCP_ALLOWED_REDIRECT_URIS):
         raise RuntimeError("Client metadata and redirect allowlist must be configured")
     if MCP_OPERATOR_SUBJECT != "ssh-mcp-operator":
         raise RuntimeError("OAuth subject must be the approved operator identity")

@@ -35,12 +35,17 @@ def service_status(jobs: JobManager | None, *, started_monotonic: float,
     counts: dict[str, int] = {}
     failures_recent = 0
     transport_recent = 0
-    try:
-        with session_store()._connect() as db:
-            db.execute("SELECT id FROM oauth_sessions LIMIT 1").fetchone()
+    if config.MCP_OAUTH_MODE == "external":
+        # No local issuance database is needed. This is local configuration
+        # readiness, not a network probe of the external issuer.
         oauth_ready = True
-    except Exception:
-        pass
+    else:
+        try:
+            with session_store()._connect() as db:
+                db.execute("SELECT id FROM oauth_sessions LIMIT 1").fetchone()
+            oauth_ready = True
+        except Exception:
+            pass
     if jobs is not None:
         try:
             with jobs.store._connect() as db:

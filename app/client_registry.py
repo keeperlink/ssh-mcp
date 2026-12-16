@@ -20,7 +20,7 @@ _MAX_IDENTITIES = 16
 _MAX_SOURCES = 8
 
 
-def parse_clients(raw: Any) -> dict[str, dict[str, Any]]:
+def parse_clients(raw: Any, *, external: bool = False) -> dict[str, dict[str, Any]]:
     """Fail closed on ambiguous labels, duplicate identities or unsafe selectors."""
     if type(raw) is not dict or len(raw) > _MAX_CLIENTS:
         raise ValueError("Invalid client definitions")
@@ -35,15 +35,26 @@ def parse_clients(raw: Any) -> dict[str, dict[str, Any]]:
         names.add(label.casefold())
         if (type(definition) is not dict
                 or not {"identities", "conversation_id"} <= set(definition)
-                or set(definition) - {"identities", "conversation_id", "offline_redirect_uris"}):
+                or set(definition) - ({"identities", "conversation_id", "offline_redirect_uris"}
+                                      | ({"external_identities"} if external else set()))):
             raise ValueError("Invalid client definition")
         values = definition["identities"]
-        if (type(values) is not list or not 1 <= len(values) <= _MAX_IDENTITIES
+        external_values = definition.get("external_identities", [])
+        if (type(external_values) is not list or len(external_values) > _MAX_IDENTITIES
+                or any(type(v) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", v)
+                       or v.startswith("dcr_") for v in external_values)):
+            raise ValueError("Invalid external client identities")
+        if (type(values) is not list or len(values) > _MAX_IDENTITIES
+                or (not values and not external_values)
                 or any(type(value) is not str for value in values)):
             raise ValueError("Invalid client identities")
         for value in values:
             if not DCR_CLIENT_ID_PATTERN.fullmatch(value):
                 _parts(value, metadata=True)
+            if value in identities:
+                raise ValueError("Duplicate OAuth client identity")
+            identities.add(value)
+        for value in external_values:
             if value in identities:
                 raise ValueError("Duplicate OAuth client identity")
             identities.add(value)
@@ -87,7 +98,7 @@ def parse_clients(raw: Any) -> dict[str, dict[str, Any]]:
             parts = _parts(uri)
             if parts.scheme != "https" or "#" in uri or "," in uri:
                 raise ValueError("Offline redirects must be HTTPS")
-        if offline and (len(offline) != len(set(offline))
+        if offline and (not values or len(offline) != len(set(offline))
                         or not values[0].startswith("https://")):
             raise ValueError("Invalid offline client")
         result[label] = definition
@@ -98,7 +109,7 @@ def parse_clients(raw: Any) -> dict[str, dict[str, Any]]:
 
 def labels(clients: dict[str, dict[str, Any]]) -> dict[str, str]:
     return {identity: name for name, data in clients.items()
-            for identity in data["identities"]}
+            for identity in [*data["identities"], *data.get("external_identities", [])]}
 
 
 def sources_for(client_id: str | None,
@@ -106,7 +117,7 @@ def sources_for(client_id: str | None,
     if client_id is None:
         return []
     for data in clients.values():
-        if client_id in data["identities"]:
+        if client_id in [*data["identities"], *data.get("external_identities", [])]:
             return cast(list[dict[str, str]], data["conversation_id"]["sources"])
     return []
 
@@ -118,5 +129,10 @@ def offline_client(clients: dict[str, dict[str, Any]]) -> tuple[str, list[str]] 
     return None
 
 
-def clients_from_environment(value: str) -> dict[str, dict[str, Any]]:
-    return parse_clients(json.loads(value))
+def external_client_ids(clients: dict[str, dict[str, Any]]) -> set[str]:
+    return {identity for data in clients.values()
+            for identity in data.get("external_identities", [])}
+
+
+def clients_from_environment(value: str, *, external: bool = False) -> dict[str, dict[str, Any]]:
+    return parse_clients(json.loads(value), external=external)

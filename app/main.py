@@ -7,7 +7,7 @@ import logging
 import os
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 
 from .config import MCP_LOG_LEVEL, MCP_OPERATOR_SUBJECT, validate_mcp_config
 from . import config
@@ -20,7 +20,7 @@ from .jobs import JobStore
 validate_mcp_config()
 
 from .mcp_gateway import create_mcp_server  # noqa: E402
-from .oauth import router as oauth_router, session_store, dcr_store  # noqa: E402
+from .oauth import router as oauth_router, session_store, dcr_store, _supported_scopes  # noqa: E402
 
 _job_registry: dict = {}
 _approvals = ApprovalManager()
@@ -36,9 +36,10 @@ async def _prune_loop(store: JobStore | None) -> None:
         try:
             if store is not None:
                 store.prune()
-            session_store().prune()
-            if os.getenv("SSH_JOBS_DB") or os.getenv("MCP_OAUTH_DB"):
-                dcr_store().prune()
+            if config.MCP_OAUTH_MODE == "builtin":
+                session_store().prune()
+                if os.getenv("SSH_JOBS_DB") or os.getenv("MCP_OAUTH_DB"):
+                    dcr_store().prune()
         except Exception:
             logging.getLogger(__name__).warning("history_retention_prune_failed")
 
@@ -57,14 +58,15 @@ async def lifespan(_app: FastAPI):
     socket_path = SOCKET if os.getenv("MCP_CONFIG_FILE") or local_socket else None
     async with control_server(
         MCP_LOG_LEVEL, socket_path, readiness.recheck if readiness is not None else None,
-        dcr_store().reload_names if (socket_path is not None
+        dcr_store().reload_names if (config.MCP_OAUTH_MODE == "builtin" and socket_path is not None
                                        and (os.getenv("SSH_JOBS_DB") or os.getenv("MCP_OAUTH_DB"))) else None,
     ), _mcp_server.session_manager.run():
         jobs = _job_registry.get("jobs")
         # Fail at startup if private session storage cannot initialize.
-        session_store()
-        if os.getenv("SSH_JOBS_DB") or os.getenv("MCP_OAUTH_DB"):
-            dcr_store()
+        if config.MCP_OAUTH_MODE == "builtin":
+            session_store()
+            if os.getenv("SSH_JOBS_DB") or os.getenv("MCP_OAUTH_DB"):
+                dcr_store()
         cleanup = asyncio.create_task(_prune_loop(jobs.store if jobs is not None else None))
         if readiness is not None:
             readiness.start()
@@ -105,8 +107,9 @@ async def ready():
     """Prove that durable audited history is reachable when jobs are enabled."""
     jobs = _job_registry.get("jobs")
     try:
-        with session_store()._connect() as db:
-            db.execute("SELECT id FROM oauth_sessions LIMIT 1").fetchone()
+        if config.MCP_OAUTH_MODE == "builtin":
+            with session_store()._connect() as db:
+                db.execute("SELECT id FROM oauth_sessions LIMIT 1").fetchone()
         if jobs is not None:
             with jobs.store._connect() as db:
                 db.execute("SELECT id FROM jobs LIMIT 1").fetchone()
@@ -128,7 +131,18 @@ if os.getenv("MCP_METRICS_ENABLED", "false").lower() == "true":
 
 
 # Keep authorization and public metadata ahead of the SDK sub-application mount.
-app.include_router(oauth_router)
+if config.MCP_OAUTH_MODE == "builtin":
+    app.include_router(oauth_router)
+else:
+    @app.get("/.well-known/oauth-protected-resource")
+    @app.get("/.well-known/oauth-protected-resource/mcp")
+    async def external_resource_metadata():
+        return JSONResponse(
+            {"resource": config.MCP_RESOURCE,
+             "authorization_servers": [config.MCP_EXTERNAL_ISSUER],
+             "scopes_supported": [*_supported_scopes(), "offline_access"]},
+            headers={"Cache-Control": "no-store"},
+        )
 if os.getenv("HISTORY_VIEWER_ENABLED", "false").lower() == "true":
     if _job_registry.get("jobs") is None:
         raise RuntimeError("History viewer requires enabled audited SSH jobs")
