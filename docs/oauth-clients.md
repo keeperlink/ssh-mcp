@@ -1,6 +1,6 @@
 # OAuth clients and tokens
 
-The MCP Streamable HTTP endpoint is `/mcp`. The server publishes
+The MCP Streamable HTTP endpoint is `/mcp`. In default built-in OAuth mode the server publishes
 metadata at `/.well-known/oauth-authorization-server` and
 `/.well-known/oauth-protected-resource`, with authorization and
 token exchange under `/oauth/authorize` and `/oauth/token`.
@@ -58,6 +58,73 @@ Refresh tokens are hashed in private SQLite and bound to their
 originating client/session; revocation blocks renewal. Previously
 issued access tokens can remain active until their own expiry.
 
+## External authorization server
+
+External mode delegates registration, authorization-code login and refresh
+to a configured HTTPS OIDC issuer. The MCP URL and local Console stay
+unchanged. Configure the server using
+[external OAuth settings](configuration.md#external-oauth-mode).
+Use predefined public clients, one per independently authorized agent,
+PKCE S256, approved exact redirect URIs (native loopback callbacks may
+use the standards-defined dynamic port), and a dedicated access-token
+audience matching the full MCP resource URL. Disable implicit and password
+grants and service accounts. Request the existing required MCP scopes and
+offline access if the issuer and client support it. Do not include unrelated
+resource audiences or rely on a client-supplied display name.
+
+### Access token contract
+
+* Issuer discovery must return the exact configured HTTPS issuer and an
+  HTTPS JWKS URI on the same trusted origin. No redirects, token-supplied
+  key URLs or per-request introspection.
+* RS256 signature, a bounded key identifier, exact issuer, exclusive
+  resource audience (string or singleton list), integral expiry/issued-at
+  and optional not-before, maximum 31-minute lifetime and 30-second skew.
+* Access-token type: `typ=Bearer` claim or explicit `at+jwt` header
+  without a conflicting token class. ID and refresh tokens are rejected.
+* Immutable allowlisted subject, explicitly registered `azp` and a scope
+  string containing required MCP scopes. A valid provider `sid` is needed
+  for restricted host or privileged approval. The server namespaces it by
+  issuer, subject and client; missing session identity never grants access.
+* This is a deliberately narrow OIDC JWT contract, not a universal provider
+  adapter. Verify actual issued and refreshed tokens before enrollment.
+
+For example, in Keycloak create an OIDC realm with RS256 access tokens,
+register each public client with standard flow and PKCE S256, restrict
+redirects, disable Full Scope Allowed and add the access-token-only
+audience mapper and required scopes. Remove unrelated audiences. Keep
+authorized user subject IDs explicit. Use 30-minute access tokens and
+configure offline sessions/rotation according to the operator's policy;
+the resource server never handles refresh tokens or issuer credentials.
+
+### Key rotation, outage and rollback
+
+The verifier caches trusted keys in memory for five minutes, refreshes on
+demand after expiry or on an unknown key (coalesced, at most once per
+30 seconds), and uses a five-second total fetch deadline. The maximum age
+since a validated fetch is 60 minutes; a successful refresh drops retired
+keys. A restart during total issuer outage has an empty cache and fails
+closed until trusted keys can be fetched. A warm cache can validate
+unexpired known-key tokens within the stale bound. Login and renewal
+remain issuer-dependent. A revoked external session cannot renew tokens,
+but issued JWTs can remain usable until expiry. Local grant revocation is
+independent. In a signing-key compromise, revoke affected issuer sessions,
+rotate/remove the key and restart the verifier to invalidate its cache.
+Publish the next verification key at least six minutes before use and
+retain old keys for the maximum accepted token lifetime plus clock skew
+after their final signing use.
+
+Before switching modes, preserve the matching prior signed configuration,
+image, credential bundle and audit database backup. Restart with the new
+mode and reauthorize clients. Existing audit history remains visible to
+the Console; legacy client-scoped ownership and grants are not inherited.
+Check discovery, actual protected calls, refresh, approval isolation and
+retired endpoints. Rollback restores the matching prior mode/configuration
+and credentials, restarts, and requires client reauthorization. Local
+`oauth-sessions` and DCR administration only manage legacy built-in state;
+revoke external OAuth sessions at the issuer. The external resource server
+does not maintain a local active OAuth session registry.
+
 ## Conversation- and agent-scoped grants
 
 Restricted host or root operations always require a verified OAuth session
@@ -105,8 +172,10 @@ used as grant identities. Generic binary upload remains a separate enhancement.
 
 ## Reverse proxy
 
-Allow `/mcp`, `/oauth/*`, OAuth `/.well-known/oauth-*` and
-`/console` with its subpaths. Preserve incoming HTTPS scheme and
+Allow `/mcp`, OAuth protected-resource discovery and `/console` with
+its subpaths. In built-in mode also allow `/oauth/*` and the
+authorization-server metadata path; in external mode these issuance
+routes are inactive and must not be redirected to another local issuer. Preserve incoming HTTPS scheme and
 Host, and forward any configured client-specific conversation header unchanged.
 Never substitute `X-Forwarded-For` or a request ID for a conversation.
 Do not expose `/metrics`, `/ready` or `/health` publicly.

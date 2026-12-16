@@ -17,7 +17,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .control import LEVELS
-from .client_registry import parse_clients, offline_client
+from .client_registry import parse_clients, offline_client, external_client_ids
 from .readiness import ReadinessSettings
 from .sealed_credentials import validate_v2_secrets
 
@@ -44,7 +44,8 @@ SECTIONS = {
     "metrics": {"enabled"},
     "viewer": {"enabled", "idle_timeout_seconds", "absolute_timeout_seconds"},
 }
-OAUTH_OPTIONAL = {"dcr_enabled"}
+OAUTH_OPTIONAL = {"dcr_enabled", "mode"}
+EXTERNAL_OAUTH_KEYS = {"mode", "issuer", "resource", "allowed_subjects"}
 VIEWER_OPTIONAL = {"story_id_max_chars", "story_id_truncate_from"}
 HARD = {"max_timeout_seconds": 36000, "max_output_bytes": 1048576,
         "max_argument_bytes": 65536, "max_arguments": 64,
@@ -145,7 +146,9 @@ def _valid_settings(settings: dict[str, Any]) -> None:
             any(type(settings[section]) is not dict or
                 not (keys <= set(settings[section]) <= (keys | VIEWER_OPTIONAL)
                      if section == "viewer" else
-                     keys <= set(settings[section]) <= (keys | OAUTH_OPTIONAL)
+                     ((set(settings[section]) == EXTERNAL_OAUTH_KEYS)
+                      if settings[section].get("mode") == "external"
+                      else keys <= set(settings[section]) <= (keys | OAUTH_OPTIONAL))
                      if section == "oauth" else set(settings[section]) == keys)
                 for section, keys in SECTIONS.items())):
         raise ValueError("Invalid service setting schema")
@@ -163,7 +166,11 @@ def _valid_settings(settings: dict[str, Any]) -> None:
             or not 1 <= upload["content_max_bytes"] <= 8 * 1024 * 1024):
         raise ValueError("Invalid signed inline upload limit")
     ReadinessSettings.from_mapping(settings.get("readiness", {}))
-    clients = parse_clients(settings["clients"])
+    mode = settings["oauth"].get("mode", "builtin")
+    if mode not in ("builtin", "external"):
+        raise ValueError("Invalid OAuth mode")
+    external = mode == "external"
+    clients = parse_clients(settings["clients"], external=external)
     for definition in clients.values():
         for identity in definition["identities"]:
             # Retain DNS-only, no-IP, no-single-label and no-backslash
@@ -173,7 +180,9 @@ def _valid_settings(settings: dict[str, Any]) -> None:
         for redirect in definition.get("offline_redirect_uris", []):
             if not _https_url(redirect) or "," in redirect:
                 raise ValueError("Invalid signed OAuth offline redirect URL")
-    if offline_client(clients) is None:
+    if external and not external_client_ids(clients):
+        raise ValueError("Managed external OAuth requires explicit client identities")
+    if not external and offline_client(clients) is None:
         raise ValueError("Managed service requires an explicit offline fallback client")
     logging_settings = settings.get("logging", {"level": "INFO"})
     if (type(logging_settings) is not dict or set(logging_settings) != {"level"}
@@ -185,9 +194,21 @@ def _valid_settings(settings: dict[str, Any]) -> None:
     jobs, history = settings["jobs"], settings["history"]
     metrics, viewer = settings["metrics"], settings["viewer"]
     issuer = oauth["issuer"]
-    if not _https_url(issuer, origin_only=True):
+    if external:
+        resource = oauth["resource"]
+        subjects = oauth["allowed_subjects"]
+        if (not _https_url(issuer) or issuer.endswith("/") or "?" in issuer
+                or not _https_url(resource) or not resource.endswith("/mcp")
+                or not _https_url(resource[:-4], origin_only=True)
+                or issuer == resource[:-4]
+                or type(subjects) is not list or not 1 <= len(subjects) <= 32
+                or any(type(sub) is not str or not 1 <= len(sub) <= 256 or "," in sub
+                       or any(not 33 <= ord(c) <= 126 for c in sub) for sub in subjects)
+                or len(set(subjects)) != len(subjects)):
+            raise ValueError("Invalid external OAuth settings")
+    elif not _https_url(issuer, origin_only=True):
         raise ValueError("Invalid HTTPS OAuth issuer")
-    if (oauth["operator_subject"] != "ssh-mcp-operator" or
+    if not external and (oauth["operator_subject"] != "ssh-mcp-operator" or
             not _positive(oauth["authorization_code_ttl_seconds"], 600) or
             type(oauth["access_token_ttl_seconds"]) is not int or
             oauth["access_token_ttl_seconds"] != 900 or
@@ -198,9 +219,9 @@ def _valid_settings(settings: dict[str, Any]) -> None:
             not _positive(oauth["login_max_failures"], 100) or
             not _positive(oauth["login_window_seconds"], 3600)):
         raise ValueError("Invalid OAuth settings")
-    if type(oauth.get("dcr_enabled", True)) is not bool:
+    if not external and type(oauth.get("dcr_enabled", True)) is not bool:
         raise ValueError("Invalid OAuth DCR toggle")
-    if (type(oauth["validate_client_metadata"]) is not bool or
+    if not external and (type(oauth["validate_client_metadata"]) is not bool or
             oauth["validate_client_metadata"] is not True):
         raise ValueError("Invalid OAuth redirect allowlist")
     if (not _https_allowlist(http["allowed_origins"], origin_only=True) or
@@ -333,10 +354,39 @@ def prepare(config_source: Path = CONFIG, secrets_source: Path = SECRETS,
     _write_private(key_path, identity)
     _write_private(target / "inventory.json", json.dumps(inventory, sort_keys=True) + "\n")
     http, oauth, ssh, jobs = (cfg[part] for part in ("http", "oauth", "ssh", "jobs"))
-    offline = offline_client(parse_clients(cfg["clients"]))
-    if offline is None:
+    external = oauth.get("mode", "builtin") == "external"
+    offline = offline_client(parse_clients(cfg["clients"], external=external))
+    if not external and offline is None:
         raise ValueError("No configured offline OAuth client")
-    issuer = oauth["issuer"]
+    # Keep the local resource origin for Console CSRF and sealed-sudo AAD.
+    issuer = oauth["resource"][:-4] if external else oauth["issuer"]
+    oauth_env = {
+        "MCP_OAUTH_MODE": "external" if external else "builtin",
+        "MCP_EXTERNAL_ISSUER": oauth["issuer"] if external else "",
+        "MCP_EXTERNAL_ALLOWED_SUBJECTS": ",".join(oauth["allowed_subjects"]) if external else "",
+        "MCP_OPERATOR_SUBJECT": "ssh-mcp-operator" if external else oauth["operator_subject"],
+        "MCP_TOKEN_SIGNING_SECRET": "" if external else secrets["oauth_signing_key"],
+        "MCP_CLIENTS": json.dumps(cfg["clients"], sort_keys=True),
+    }
+    if external:
+        # Keep the original credential bundle intact for rollback. Never load
+        # built-in issuance credentials into the external service environment.
+        auth_env.update({"MCP_LOGIN_VERIFIER": "null", "MCP_LOGIN_KEY": ""})
+        oauth_env.update({"MCP_DCR_ENABLED": "false", "MCP_CIMD_VALIDATE_REMOTE": "false"})
+    else:
+        assert offline is not None
+        oauth_env.update({
+            "MCP_ACCESS_TOKEN_TTL": str(oauth["access_token_ttl_seconds"]),
+            "MCP_SESSION_TTL_DEFAULT": str(oauth["session_ttl_seconds"]),
+            "MCP_AUTH_CODE_TTL": str(oauth["authorization_code_ttl_seconds"]),
+            "MCP_CIMD_CLIENT_ID": offline[0],
+            "MCP_CIMD_VALIDATE_REMOTE": "true" if oauth["validate_client_metadata"] else "false",
+            "MCP_CIMD_CACHE_TTL": str(oauth["client_metadata_cache_seconds"]),
+            "MCP_DCR_ENABLED": "true" if oauth.get("dcr_enabled", True) else "false",
+            "MCP_ALLOWED_REDIRECT_URIS": ",".join(offline[1]),
+            "MCP_LOGIN_MAX_FAILURES": str(oauth["login_max_failures"]),
+            "MCP_LOGIN_WINDOW_SECONDS": str(oauth["login_window_seconds"]),
+        })
     return {
         **ReadinessSettings.from_mapping(cfg.get("readiness", {})).environment(),
         "MCP_ENVIRONMENT": cfg["environment"],
@@ -347,19 +397,7 @@ def prepare(config_source: Path = CONFIG, secrets_source: Path = SECRETS,
             "localhost,localhost:*,127.0.0.1,127.0.0.1:*"),
         "MCP_ALLOWED_ORIGINS": ",".join(http["allowed_origins"]),
         "REQUEST_TIMEOUT": str(http["request_timeout_seconds"]),
-        "MCP_TOKEN_SIGNING_SECRET": secrets["oauth_signing_key"],
-        "MCP_OPERATOR_SUBJECT": oauth["operator_subject"],
-        "MCP_ACCESS_TOKEN_TTL": str(oauth["access_token_ttl_seconds"]),
-        "MCP_SESSION_TTL_DEFAULT": str(oauth["session_ttl_seconds"]),
-        "MCP_AUTH_CODE_TTL": str(oauth["authorization_code_ttl_seconds"]),
-        "MCP_CIMD_CLIENT_ID": offline[0],
-        "MCP_CLIENTS": json.dumps(cfg["clients"], sort_keys=True),
-        "MCP_CIMD_VALIDATE_REMOTE": "true" if oauth["validate_client_metadata"] else "false",
-        "MCP_CIMD_CACHE_TTL": str(oauth["client_metadata_cache_seconds"]),
-        "MCP_DCR_ENABLED": "true" if oauth.get("dcr_enabled", True) else "false",
-        "MCP_ALLOWED_REDIRECT_URIS": ",".join(offline[1]),
-        "MCP_LOGIN_MAX_FAILURES": str(oauth["login_max_failures"]),
-        "MCP_LOGIN_WINDOW_SECONDS": str(oauth["login_window_seconds"]),
+        **oauth_env,
         "MCP_SSH_TOOLS_ENABLED": "true", "SSH_EXECUTOR_ENABLED": "true",
         "SSH_JOBS_ENABLED": "true", "SSH_JOBS_DB": jobs["database"],
         "SSH_JOBS_RETENTION_MONTHS": str(jobs["retention_months"]),
